@@ -12,6 +12,32 @@
 #include <unistd.h>
 #include <sched.h>
 
+void tm_pin_game_thread(void) {
+#ifdef __ANDROID__
+    static __thread int attempted;
+    if (attempted) return;
+    attempted = 1;
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    CPU_SET(3, &cpus); CPU_SET(4, &cpus); CPU_SET(5, &cpus); CPU_SET(6, &cpus);
+    int err = pthread_setaffinity_np(pthread_self(), sizeof cpus, &cpus);
+    if (err) TM_WARN("thread: game/JIT affinity CPUs 3-6 unavailable (%d)", err);
+#endif
+}
+
+void tm_pin_audio_thread(void) {
+#ifdef __ANDROID__
+    static __thread int attempted;
+    if (attempted) return;
+    attempted = 1;
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    CPU_SET(7, &cpus);
+    int err = pthread_setaffinity_np(pthread_self(), sizeof cpus, &cpus);
+    if (err) TM_WARN("thread: DirectSound affinity CPU 7 unavailable (%d)", err);
+#endif
+}
+
 struct tm_thread {
     tm_object obj;            /* waitable: signaled on exit */
     uint32_t tid;
@@ -109,6 +135,7 @@ static void bind_thread(tm_thread *t) {
 }
 
 int tm_thread_attach_main(uint32_t stack_size) {
+    tm_pin_game_thread();
     build_peb();
     tm_thread *t = thread_new(stack_size);
     t->host = pthread_self();
@@ -138,6 +165,7 @@ static void thread_finish(tm_thread *t, uint32_t code) {
 
 static void *thread_main(void *arg) {
     tm_thread *t = arg;
+    tm_pin_game_thread();
     tm_machine_lock();
     bind_thread(t);
     /* wait while suspended (ResumeThread clears it) */

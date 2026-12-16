@@ -68,18 +68,23 @@ static inline __attribute__((always_inline)) Object* findObject(uint32_t address
     auto found=objects.find(address);return found==objects.end()?nullptr:&found->second;
 }
 std::map<IUnknown*,uint32_t> addresses;
-// Dynamic vertex/index buffers (AC_VB_SHADOW, default on): a persistent guest copy per buffer and a
-// host mirror of what was last written to the native buffer. A lock hands out the guest copy without
-// allocating or copying; the unlock writes back only the 64-byte chunks that changed (or that are
-// unknown since a DISCARD). The game streams UI and particles through a 32 KB ring locked
-// NOOVERWRITE "from the current offset to the end", which used to copy the whole tail in and out.
-struct BufferShadow{uint32_t guest=0,size=0;std::vector<uint8_t> mirror;std::vector<uint64_t> valid;};  // valid: 1 bit per 64 B, 1 word per 4 KB
+// Dynamic vertex/index buffers use persistent guest storage. Unlocked ranges are
+// coalesced and uploaded to DXVK immediately before a draw, preserving D3D9 ring flags.
+struct PendingBufferRange{uint32_t offset,size,flags;};
+struct BufferShadow{
+    uint32_t guest=0,size=0;
+    std::vector<uint8_t> mirror;
+    std::vector<uint64_t> valid;
+    std::vector<PendingBufferRange> pending;
+    bool discardPending=false;
+};
 std::unordered_map<uint32_t,BufferShadow> bufferShadows;
 struct LockStats{uint64_t ns=0,bytesIn=0,bytesOut=0;uint32_t locks=0,shadowLocks=0;}lockStats;
 extern "C" void acBridgeLockStats(uint64_t* ns,uint64_t* bytesIn,uint64_t* bytesOut,uint32_t* locks,uint32_t* shadowLocks){
     *ns=lockStats.ns;*bytesIn=lockStats.bytesIn;*bytesOut=lockStats.bytesOut;*locks=lockStats.locks;*shadowLocks=lockStats.shadowLocks;lockStats=LockStats{};
 }
 bool bufferShadowEnabled(){static int on=-1;if(on<0){const char* e=std::getenv("AC_VB_SHADOW");on=!(e&&*e=='0');}return on;}
+HRESULT flushBufferShadows();
 std::atomic<ANativeWindow*> hostWindow{nullptr};
 std::atomic<bool> surfaceRequested{false},surfaceAvailable{false};
 void* pointer(uint32_t address){return address?static_cast<uint8_t*>(guestBase)+address:nullptr;}
@@ -468,7 +473,7 @@ uint32_t dispatchGuestD3D9(uint32_t token,const uint32_t* args,uint32_t* argumen
         if(method==14){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=surface->UnlockRect();releaseLock(args[0],0);return status;}}
     if(kind==6||kind==7){
         if(method==11){*argumentCount=5;return kind==6?lockBuffer<IDirect3DVertexBuffer9,D3DVERTEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]):lockBuffer<IDirect3DIndexBuffer9,D3DINDEXBUFFER_DESC>(args[0],args[1],args[2],args[3],args[4]);}
-        if(method==12){*argumentCount=1;copyLockBack(args[0],0);HRESULT status=kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
+        if(method==12){*argumentCount=1;bool shadow=isShadowLock(args[0],0);copyLockBack(args[0],0);HRESULT status=shadow?D3D_OK:kind==6?static_cast<IDirect3DVertexBuffer9*>(object)->Unlock():static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();releaseLock(args[0],0);return status;}}
     if(kind==14){auto texture=static_cast<IDirect3DVolumeTexture9*>(object);
         if(method==18){*argumentCount=3;IDirect3DVolume9* volume=nullptr;HRESULT status=texture->GetVolumeLevel(args[1],&volume);uint32_t address=SUCCEEDED(status)?wrap(volume,Kind::Volume):0;if(address)attachTextureSurface(args[0],address);if(args[2])write(args[2],address);return status;}
         if(method==19){*argumentCount=5;return lockVolumeTexture(args[0],args[1],args[2],static_cast<const D3DBOX*>(pointer(args[3])),args[4]);}

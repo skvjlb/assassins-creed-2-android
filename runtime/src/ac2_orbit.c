@@ -94,6 +94,18 @@ typedef struct {
     uint16_t name_w[128];
 } orbit_writer;
 
+typedef struct orbit_save_job {
+    struct orbit_save_job *next;
+    uint32_t prod, id;
+    uint8_t *data;
+    size_t size;
+    uint16_t name_w[128];
+} orbit_save_job;
+
+static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_save_cv = PTHREAD_COND_INITIALIZER;
+static orbit_save_job *g_save_head, *g_save_tail;
+
 typedef struct {
     int used;
     uint32_t prod, id, size;
@@ -106,6 +118,43 @@ static orbit_reader g_readers[MAX_RW];
 static orbit_writer g_writers[MAX_RW];
 static orbit_info   g_infos[MAX_INFO];
 static uint32_t     g_list_arr;
+
+static void *orbit_save_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_save_mu);
+        while (!g_save_head) pthread_cond_wait(&g_save_cv, &g_save_mu);
+        orbit_save_job *job = g_save_head;
+        g_save_head = job->next;
+        if (!g_save_head) g_save_tail = NULL;
+        pthread_mutex_unlock(&g_save_mu);
+
+        char path[1200];
+        save_path(job->prod, job->id, "sav", path, sizeof path);
+        FILE *file = fopen(path, "wb");
+        int save_ok = file != NULL;
+        if (file) {
+            if (job->size && fwrite(job->data, 1, job->size, file) != job->size) save_ok = 0;
+            if (fclose(file) != 0) save_ok = 0;
+        }
+        if (save_ok) TM_INFO("orbit: saved %s (%zu bytes)", path, job->size);
+        else TM_ERR("orbit: failed to write save %s", path);
+
+        if (job->name_w[0]) {
+            save_path(job->prod, job->id, "name", path, sizeof path);
+            FILE *name = fopen(path, "wb");
+            int name_ok = name != NULL;
+            if (name) {
+                if (fwrite(job->name_w, 2, 127, name) != 127) name_ok = 0;
+                if (fclose(name) != 0) name_ok = 0;
+            }
+            if (!name_ok) TM_ERR("orbit: failed to write save name %s", path);
+        }
+        free(job->data);
+        free(job);
+    }
+    return NULL;
+}
 
 /* Handle encoding: 0x6F010000 + i (reader), 0x6F020000 + i (writer), 0x6F030000 + i (info), 0x6F040001 (ServerBox pipe) */
 #define H_SESSION    0x6F000001u
@@ -341,7 +390,7 @@ int ac2_orbit_pipe_write(uint32_t h, uint32_t buf, uint32_t n, uint32_t put, uin
                 pthread_mutex_lock(&g_pipe_mu);
                 pipe_enqueue_locked(rep, rlen);
                 pthread_mutex_unlock(&g_pipe_mu);
-            } else {
+            } else if (mid != 3) {
                 TM_INFO("orbit: ServerBox msg %04X (len=%u)", mid, plen);
             }
             off += flen;
@@ -575,7 +624,13 @@ static void shim_MgOrbitdllSaveGameWriterWrite(void) {
         if (w->size + len > w->cap) {
             size_t ncap = (w->size + len) * 2;
             if (ncap < 4096) ncap = 4096;
-            w->data = realloc(w->data, ncap);
+            uint8_t *data = realloc(w->data, ncap);
+            if (!data) {
+                TM_ERR("orbit: WriterWrite(%08X) could not allocate %zu bytes", h, ncap);
+                queue_cb(lst, 2, req, 0, 0, 0, 0);
+                RET(0, 0);
+            }
+            w->data = data;
             w->cap = ncap;
         }
         memcpy(w->data + w->size, G2H(buf), len);
@@ -591,21 +646,22 @@ static void shim_MgOrbitdllSaveGameWriterClose(void) {
     uint32_t idx = ARG(0) - H_WRITER;
     if (idx < MAX_RW && g_writers[idx].used) {
         orbit_writer *w = &g_writers[idx];
-        char p[1200];
-        save_path(w->prod, w->id, "sav", p, sizeof p);
-        FILE *f = fopen(p, "wb");
-        if (f) {
-            if (w->data && w->size) fwrite(w->data, 1, w->size, f);
-            fclose(f);
-            TM_INFO("orbit: saved %s (%zu bytes)", p, w->size);
+        orbit_save_job *job = calloc(1, sizeof *job);
+        if (!job) {
+            TM_ERR("orbit: could not queue save %u/%u", w->prod, w->id);
+            RET(0, 0);
         }
-        if (w->name_w[0]) {
-            save_path(w->prod, w->id, "name", p, sizeof p);
-            FILE *nf = fopen(p, "wb");
-            if (nf) { fwrite(w->name_w, 2, 127, nf); fclose(nf); }
-        }
-        free(w->data);
-        w->data = NULL;
+        job->prod = w->prod; job->id = w->id;
+        job->data = w->data; job->size = w->size;
+        memcpy(job->name_w, w->name_w, sizeof job->name_w);
+        pthread_mutex_lock(&g_save_mu);
+        if (g_save_tail) g_save_tail->next = job;
+        else g_save_head = job;
+        g_save_tail = job;
+        pthread_cond_signal(&g_save_cv);
+        pthread_mutex_unlock(&g_save_mu);
+        w->data = NULL; w->size = w->cap = 0;
+        memset(w->name_w, 0, sizeof w->name_w);
         w->used = 0;
     }
     RET(1, 0);
@@ -663,5 +719,10 @@ static const tm_shim_def orbit_shims[] = {
 };
 
 void ac2_orbit_register(void) {
+    pthread_t writer;
+    int err = pthread_create(&writer, NULL, orbit_save_worker, NULL);
+    if (err) tm_fatal("orbit: save writer thread creation failed (%d)", err);
+    err = pthread_detach(writer);
+    if (err) tm_fatal("orbit: save writer thread detach failed (%d)", err);
     tm_register_shims(orbit_shims, sizeof orbit_shims / sizeof orbit_shims[0]);
 }

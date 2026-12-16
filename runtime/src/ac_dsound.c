@@ -258,6 +258,7 @@ static _Atomic uint64_t g_aa_last_cb;
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 static aaudio_data_callback_result_t aa_cb(AAudioStream *s, void *u, void *data, int32_t frames) {
     (void)s; (void)u;
+    tm_pin_audio_thread();
     g_aa_last_cb = now_ns();
     if (g_paused) memset(data, 0, sizeof(float) * 2 * (size_t)frames);
     else mix((float *)data, (uint32_t)frames);
@@ -310,6 +311,7 @@ static int open_output(void) {
 }
 static void *supervisor_main(void *arg) {
     (void)arg;
+    tm_pin_audio_thread();
     static float scratch[2 * 480];
     uint64_t next_try = 0;
     for (;;) {

@@ -62,6 +62,8 @@ void     tm_video_register(void);                  /* video.c: native VP8 decodi
 void     tm_parallel_register(void);
 recomp_func_t tm_parallel_wrap_export(const char *dll, const char *name, recomp_func_t fn);
 void     tm_cpu_bind(void);                        /* give this host thread a guest state object */
+void     tm_pin_game_thread(void);                 /* Android: game/JIT threads on CPUs 3-6 */
+void     tm_pin_audio_thread(void);                /* Android: DirectSound mixer on CPU 7 */
 #if defined(RECOMP_CPU_STRUCT) && defined(RECOMP_CPU_TLS_SLOT)
 static inline int tm_cpu_bound(void) { return recomp_cpu_get() != NULL; }
 #else

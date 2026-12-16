@@ -46,35 +46,51 @@ HRESULT lockPixels(uint32_t address,uint32_t subresource,const D3DSURFACE_DESC& 
     write(output,native.Pitch);write(output+4,temporary);return D3D_OK;
 }
 uint64_t lockClock(){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
-// Writes the changed chunks of a shadowed buffer lock back (see BufferShadow).
-void shadowWriteBack(BufferShadow& sh,const ResourceLock& l){
-    if(l.flags&D3DLOCK_READONLY)return;
-    const uint8_t* shadow=static_cast<const uint8_t*>(pointer(sh.guest));uint8_t* mirror=sh.mirror.data();
-    uint8_t* native=static_cast<uint8_t*>(l.native)-l.bufferOffset;          // indexed by buffer offset
-    const uint32_t begin=l.bufferOffset,end=l.bufferOffset+l.size;
-    uint32_t runStart=0;bool inRun=false;
-    auto flush=[&](uint32_t a,uint32_t b){std::memcpy(native+a,shadow+a,b-a);std::memcpy(mirror+a,shadow+a,b-a);lockStats.bytesOut+=b-a;};
+void shadowQueueWrite(BufferShadow& shadow,const ResourceLock& lock){
+    if(lock.flags&D3DLOCK_READONLY)return;
+    const uint8_t* guest=static_cast<const uint8_t*>(pointer(shadow.guest));
+    const uint32_t begin=lock.bufferOffset,end=lock.bufferOffset+lock.size;
+    uint32_t run=0;bool inRun=false;
+    auto queue=[&](uint32_t a,uint32_t b){
+        if(!shadow.pending.empty()){
+            auto& last=shadow.pending.back();
+            if(last.offset+last.size==a&&last.flags==lock.flags){last.size+=b-a;return;}
+        }
+        shadow.pending.push_back({a,b-a,lock.flags});
+    };
     for(uint32_t block=begin&~4095u;block<end;block+=4096){
         uint32_t a=std::max(begin,block),b=std::min(end,block+4096);
-        uint64_t& word=sh.valid[block>>12];
+        uint64_t& word=shadow.valid[block>>12];
         uint32_t c0=(a-block)>>6,c1=(b-block+63)>>6;
         uint64_t mask=c1-c0==64?~0ull:((1ull<<(c1-c0))-1)<<c0;
-        if((word&mask)==mask&&std::memcmp(shadow+a,mirror+a,b-a)==0){if(inRun){flush(runStart,a);inRun=false;}continue;}
+        if((word&mask)==mask&&std::memcmp(guest+a,shadow.mirror.data()+a,b-a)==0){
+            if(inRun){queue(run,a);inRun=false;}
+            continue;
+        }
         for(uint32_t c=c0;c<c1;++c){
             uint32_t ca=std::max(a,block+c*64),cb=std::min(b,block+c*64+64);
-            bool dirty=!(word>>c&1)||std::memcmp(shadow+ca,mirror+ca,cb-ca)!=0;
-            if(dirty){if(!inRun){runStart=ca;inRun=true;}}
-            else if(inRun){flush(runStart,ca);inRun=false;}
-            if(cb-ca==64)word|=1ull<<c;                                     // whole chunk now matches the native buffer
+            bool dirty=!(word>>c&1)||std::memcmp(guest+ca,shadow.mirror.data()+ca,cb-ca)!=0;
+            if(dirty){
+                if(!inRun){run=ca;inRun=true;}
+                std::memcpy(shadow.mirror.data()+ca,guest+ca,cb-ca);
+            }else if(inRun){queue(run,ca);inRun=false;}
+            if(cb-ca==64)word|=1ull<<c;
         }
     }
-    if(inRun)flush(runStart,end);
+    if(inRun)queue(run,end);
 }
 void copyLockBack(uint32_t address,uint32_t subresource){
     auto lock=resourceLocks.find(lockKey(address,subresource));if(lock==resourceLocks.end())throw std::runtime_error("D3D9 unlock without guest lock");
     auto& data=lock->second;
     if(data.shadow){
-        uint64_t t0=lockClock();auto sh=bufferShadows.find(address);if(sh!=bufferShadows.end())shadowWriteBack(sh->second,data);
+        uint64_t t0=lockClock();auto sh=bufferShadows.find(address);
+        if(sh!=bufferShadows.end()){
+            if(data.flags&D3DLOCK_DISCARD){
+                sh->second.pending.clear();sh->second.discardPending=true;
+                std::fill(sh->second.valid.begin(),sh->second.valid.end(),0);
+            }
+            shadowQueueWrite(sh->second,data);
+        }
         lockStats.ns+=lockClock()-t0;return;
     }
     uint64_t t0=data.buffer?lockClock():0;
@@ -93,6 +109,53 @@ void copyLockBack(uint32_t address,uint32_t subresource){
     if(data.buffer)lockStats.ns+=lockClock()-t0;
 }
 
+HRESULT flushBufferShadows(){
+    for(auto& [address,shadow]:bufferShadows){
+        if(shadow.pending.empty())continue;
+        auto found=objects.find(address);
+        if(found==objects.end())throw std::runtime_error("D3D9 shadow buffer object disappeared");
+        auto ranges=shadow.pending;
+        std::sort(ranges.begin(),ranges.end(),[](const auto& a,const auto& b){return a.offset<b.offset;});
+        std::vector<PendingBufferRange> merged;
+        for(const auto& range:ranges){
+            if(!merged.empty()&&range.offset<=merged.back().offset+merged.back().size){
+                auto& last=merged.back();
+                last.size=std::max(last.offset+last.size,range.offset+range.size)-last.offset;
+                last.flags&=range.flags;
+            }else merged.push_back(range);
+        }
+        uint32_t begin=merged.front().offset;
+        uint32_t end=merged.back().offset+merged.back().size;
+        bool allNoOverwrite=std::all_of(merged.begin(),merged.end(),[](const auto& range){return (range.flags&D3DLOCK_NOOVERWRITE)!=0;});
+        DWORD flags=shadow.discardPending?D3DLOCK_DISCARD:allNoOverwrite?D3DLOCK_NOOVERWRITE:0;
+        void* native=nullptr;HRESULT status;
+        uint64_t t0=lockClock();
+        if(found->second.kind==Kind::VertexBuffer)
+            status=static_cast<IDirect3DVertexBuffer9*>(found->second.native)->Lock(begin,end-begin,&native,flags);
+        else if(found->second.kind==Kind::IndexBuffer)
+            status=static_cast<IDirect3DIndexBuffer9*>(found->second.native)->Lock(begin,end-begin,&native,flags);
+        else throw std::runtime_error("D3D9 shadow attached to a non-buffer object");
+        if(FAILED(status))return status;
+        if(!native){
+            if(found->second.kind==Kind::VertexBuffer)static_cast<IDirect3DVertexBuffer9*>(found->second.native)->Unlock();
+            else static_cast<IDirect3DIndexBuffer9*>(found->second.native)->Unlock();
+            return D3DERR_INVALIDCALL;
+        }
+        for(const auto& range:merged)
+            std::memcpy(static_cast<uint8_t*>(native)+(range.offset-begin),
+                        static_cast<uint8_t*>(pointer(shadow.guest))+range.offset,range.size);
+        HRESULT unlock=found->second.kind==Kind::VertexBuffer
+            ?static_cast<IDirect3DVertexBuffer9*>(found->second.native)->Unlock()
+            :static_cast<IDirect3DIndexBuffer9*>(found->second.native)->Unlock();
+        lockStats.ns+=lockClock()-t0;
+        for(const auto& range:merged)lockStats.bytesOut+=range.size;
+        if(FAILED(unlock))return unlock;
+        shadow.pending.clear();shadow.discardPending=false;
+    }
+    return D3D_OK;
+}
+
+bool isShadowLock(uint32_t address,uint32_t subresource){auto lock=resourceLocks.find(lockKey(address,subresource));return lock!=resourceLocks.end()&&lock->second.shadow;}
 void releaseLock(uint32_t address,uint32_t subresource){auto lock=resourceLocks.find(lockKey(address,subresource));if(lock!=resourceLocks.end()){if(!lock->second.shadow)freeGuest(lock->second.guest);resourceLocks.erase(lock);}}
 HRESULT lockTexture(uint32_t address,uint32_t level,uint32_t output,const RECT* rect,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,level)))return D3DERR_INVALIDCALL;
@@ -114,17 +177,22 @@ HRESULT lockSurface(uint32_t address,uint32_t output,const RECT* rect,uint32_t f
 template<class Buffer,class Desc>HRESULT lockBuffer(uint32_t address,uint32_t offset,uint32_t size,uint32_t output,uint32_t flags){
     if(!output||resourceLocks.count(lockKey(address,0)))return D3DERR_INVALIDCALL;
     auto buffer=nativeObject<Buffer>(address);Desc desc{};HRESULT status=buffer->GetDesc(&desc);if(FAILED(status))return status;
-    void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
+    if(offset>desc.Size)return D3DERR_INVALIDCALL;
     if(!size)size=desc.Size-offset;
+    if(!size||size>desc.Size-offset)return D3DERR_INVALIDCALL;
     uint64_t t0=lockClock();++lockStats.locks;
-    if(bufferShadowEnabled()&&(desc.Usage&D3DUSAGE_DYNAMIC)&&desc.Size<=(4u<<20)&&offset<=desc.Size&&size<=desc.Size-offset){
+    if(bufferShadowEnabled()&&(desc.Usage&D3DUSAGE_DYNAMIC)&&!(flags&D3DLOCK_READONLY)&&desc.Size<=(4u<<20)){
         auto& sh=bufferShadows[address];
-        if(!sh.guest){sh.guest=allocateGuest(desc.Size);sh.size=desc.Size;sh.mirror.assign(desc.Size,0);sh.valid.assign((desc.Size+4095)/4096,0);}
-        if(flags&D3DLOCK_DISCARD)std::fill(sh.valid.begin(),sh.valid.end(),0);   // new backing memory: contents unknown
-        ResourceLock l{native,sh.guest+offset,size,size,size,1,flags};l.buffer=true;l.shadow=true;l.bufferOffset=offset;
+        if(!sh.guest){
+            sh.guest=allocateGuest(desc.Size);sh.size=desc.Size;
+            sh.mirror.assign(desc.Size,0);sh.valid.assign((desc.Size+4095)/4096,0);
+        }
+        ResourceLock l{nullptr,sh.guest+offset,size,size,size,1,flags};l.buffer=true;l.shadow=true;l.bufferOffset=offset;
         resourceLocks.emplace(lockKey(address,0),l);write(output,sh.guest+offset);
         ++lockStats.shadowLocks;lockStats.ns+=lockClock()-t0;return D3D_OK;
     }
+    if(bufferShadows.count(address)){status=flushBufferShadows();if(FAILED(status))return status;}
+    void* native=nullptr;status=buffer->Lock(offset,size,&native,flags);if(FAILED(status))return status;
     uint32_t temporary=allocateGuest(size);
     if(!(flags&D3DLOCK_DISCARD)){std::memcpy(pointer(temporary),native,size);lockStats.bytesIn+=size;}
     ResourceLock l{native,temporary,size,size,size,1,flags};l.buffer=true;
