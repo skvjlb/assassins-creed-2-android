@@ -1,8 +1,10 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /*
  * thread.c - guest threads on host pthreads, TEB/PEB, TLS/FLS slots,
  * thread objects and the boot sequence.
  */
-#define _GNU_SOURCE
 #include "tmrt.h"
 #include <pthread.h>
 #include <setjmp.h>
